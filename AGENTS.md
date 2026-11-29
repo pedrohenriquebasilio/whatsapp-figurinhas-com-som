@@ -109,7 +109,7 @@ atualizar à mão uma vez (baixar o ZIP de novo mantendo `sessao/` e `.env`, ou 
 | "Quero usar o !atualizar do meu número" | `ADMIN_NUMBERS=5511999998888` (mesmo formato do `ALLOWED_NUMBERS`) |
 
 Depois de mudar o `.env`, é preciso **parar (`Ctrl + C`) e rodar `npm start` de novo**.
-Vazio em `ALLOWED_NUMBERS` = **qualquer pessoa** pode usar. O próprio número do bot sempre pode.
+Quem pode usar fica em `dados/liberados.txt` (`LIBERADOS_FILE`; números, JIDs `@g.us` de grupo ou `contatos`), relido sem reiniciar; `ALLOWED_NUMBERS` soma a ele. Arquivo ausente ou vazio = **só o número do bot** (código em `src/allowlist.ts` e `allowed` em `src/bot.ts`).
 
 ## 6. Mapa do código (para quando for alterar)
 

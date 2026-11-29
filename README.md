@@ -252,7 +252,8 @@ Quem cuida do bot manda `!erros` para ver os últimos erros, ou `!erros 3f9a1c` 
 
 | Variável | Padrão | Para quê |
 |---|---|---|
-| `ALLOWED_NUMBERS` | vazio (todos) | Números que podem usar o bot (só dígitos, com DDI e DDD, separados por vírgula). Ex.: `5511999998888`. Número brasileiro sem o 55, ou com/sem o 9 da frente, também é reconhecido. |
+| `LIBERADOS_FILE` | `DATA_DIR/liberados.txt` | Arquivo de quem pode usar o bot, relido a cada mensagem (sem reiniciar). Uma entrada por linha, `#` = comentário: número (`5511999998888`), grupo (`123…@g.us`, todos do grupo; os JIDs ficam em `DATA_DIR/grupos.json`) ou `contatos` (qualquer contato salvo na agenda, guardados em `DATA_DIR/contatos.json`). **Ausente ou vazio = só o número do bot.** Quem não está liberado é ignorado em silêncio. |
+| `ALLOWED_NUMBERS` | vazio | Números extras liberados, somados ao arquivo (só dígitos, com DDI e DDD, separados por vírgula). Número brasileiro sem o 55, ou com/sem o 9 da frente, também é reconhecido. |
 | `ADMIN_NUMBERS` | vazio | Números de quem cuida do bot e pode usar o `!atualizar` (mesmo formato do `ALLOWED_NUMBERS`). O próprio número do bot sempre pode. |
 | `AUTO_UPDATE` | `true` | `false` desliga a [atualização automática](#atualização-automática). O `!atualizar off`/`on` muda esse valor. |
 | `PAIRING_NUMBER` | vazio (QR code) | Número do bot, para conectar por **código** em vez de QR. Necessário quando o bot roda no mesmo celular do WhatsApp ([Termux](#termux-android)). |
@@ -264,7 +265,7 @@ Quem cuida do bot manda `!erros` para ver os últimos erros, ou `!erros 3f9a1c` 
 | `MAX_PARALLEL` | automático | Figurinhas ao mesmo tempo (1, 2 ou 3 conforme os núcleos; 1 no Termux). |
 | `MAX_MESSAGE_AGE_MINUTES` | `180` | Ao voltar de uma queda, responde pedidos de até tantos minutos atrás. |
 | `MAX_MESSAGES_PER_MINUTE` | `60` | Ritmo máximo de mensagens enviadas pelo bot. |
-| `DATA_DIR` | `./dados` | Pedidos pendentes e registro de erros (não compartilhe). |
+| `DATA_DIR` | `./dados` | Pedidos pendentes, registro de erros, liberados, contatos e grupos (não compartilhe). |
 | `FFMPEG_PATH`, `FFPROBE_PATH` | PATH | Caminho do FFmpeg, se não estiver no PATH. |
 | `YTDLP_PATH` | PATH | `yt-dlp` opcional, usado como reserva se as bibliotecas JS falharem. |
 | `DEBUG` | `false` | Mostra cada mensagem recebida e o tempo de cada etapa (sem conteúdo nem números). |
@@ -353,7 +354,7 @@ Está começando: desde novembro de 2026 o WhatsApp libera aos poucos, para algu
 Mande `!som 1:23 <link>` (começa em 1:23 e usa até 10 s) ou `!som 1:23-1:28 <link>` (só esse pedaço). Ou, no YouTube, use **Compartilhar › Começar em** e mande o link com `!som`. Só o trecho é baixado, então funciona até com vídeos de horas.
 
 **Funciona em grupo?**
-Sim. Qualquer participante pode mandar `!som` com um vídeo ou respondendo a um vídeo do grupo (respeitando `ALLOWED_NUMBERS`, se configurado).
+Sim. Qualquer participante pode mandar `!som` com um vídeo ou respondendo a um vídeo do grupo (se o grupo ou a pessoa estiver no `liberados.txt`).
 
 **Por que a figurinha chegou sem som?**
 O bot responde com o motivo: o vídeo não tinha áudio, o áudio era mudo, ou o WhatsApp recusou a versão com som. Nesse caso ele manda a versão sem som para você não ficar sem nada.
@@ -375,7 +376,7 @@ Sim, o bot precisa estar rodando para responder. Se ficar fora do ar por pouco t
 | Termux: o bot para com a tela apagada | Rode `termux-wake-lock` e tire o Termux da economia de bateria nas configurações do Android. |
 | O `INICIAR-WINDOWS.bat` diz que não achou o FFmpeg logo depois de instalar | Feche a janela e abra o arquivo de novo (o Windows só enxerga programas novos numa janela nova). |
 | "Não entendi o tempo…" | Use `!som 0:42` ou `!som 0:42-0:47` (minutos:segundos). |
-| Bot não responde | Rode com `DEBUG=true` e veja se as mensagens chegam; confira `ALLOWED_NUMBERS`. |
+| Bot não responde | Rode com `DEBUG=true` e veja se as mensagens chegam; confira o `liberados.txt` (vazio = só o número do bot). |
 | Alguém recebeu "erro XYZ · ref abc123" | Mande `!erros abc123` ao bot (ou digite `erros abc123` na janela) para ver o detalhe técnico. |
 | "O bot caiu 5 vezes em 10 minutos" | Leia o erro na tela (ou em `dados/erros.jsonl`), resolva e abra o bot de novo. |
 | "Outra cópia do bot abriu esta mesma sessão" | Só pode haver um bot rodando por sessão. Feche o outro. |

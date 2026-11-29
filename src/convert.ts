@@ -85,7 +85,7 @@ export type StickerResult = {
  * continua do mesmo tamanho na tela.
  */
 const LADDER: readonly (readonly [number, number, number])[] = [
-  [15, 60, 512], [12, 50, 512], [10, 45, 448], [10, 35, 384], [8, 30, 320], [6, 25, 256], [5, 20, 192],
+  [30, 60, 512], [24, 55, 512], [20, 50, 512], [15, 45, 448], [12, 35, 384], [10, 30, 320], [8, 25, 256],
 ];
 
 function withMetadata(webp: Buffer, meta?: StickerMetadata): Buffer {
@@ -237,8 +237,8 @@ export async function createAnimatedSticker(input: Buffer, options: StickerOptio
         (error: Error) => ({ audio: undefined, silent: false, error }))
       : undefined;
 
-    // 1. Intermediário: enquadrado em 512, no máximo 15 quadros/s, só o trecho escolhido.
-    const baseFps = Math.min(15, Math.round(info.fps ?? 15)) || 15;
+    // 1. Intermediário: enquadrado em 512, no máximo 30 quadros/s, só o trecho escolhido.
+    const baseFps = Math.min(30, Math.round(info.fps ?? 30)) || 30;
     await timed('decodificar', () => ffmpeg(['-loglevel', 'error', ...seekArgs(start), '-t', seconds.toFixed(3), '-i', source,
       '-map', '0:v:0', '-an', '-sn', '-dn', '-vf', framingFilter(fit, baseFps),
       '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv444p', base], 120_000)

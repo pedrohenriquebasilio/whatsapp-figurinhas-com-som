@@ -72,7 +72,7 @@ O bot roda no seu computador ou servidor, conectado a um número de WhatsApp com
 |---|---|
 | `!som` (ou `!fs`) | Figurinha animada **com som**. Mande o vídeo com essa legenda ou responda a um vídeo com `!som`. |
 | `!som <link>` | O mesmo, a partir de um link de **YouTube, TikTok ou Instagram**. |
-| `!som 0:42 <link>` | Começa no **0:42** e usa até 10 s. `!som 0:42-0:47` usa só esse pedaço. Também vale com vídeo enviado. |
+| `!som 0:42 <link>` | Começa no **0:42** e usa 10 s. `!som 0:42-1:05` usa só esse pedaço, de **até 30 s**. Também vale com vídeo enviado. |
 | `!fig` (ou `!f`, `!s`) | Figurinha comum, sem som, de foto, vídeo, GIF ou link (aceita o trecho também). |
 | `!ajuda` | Lista os comandos. |
 | `!atualizar` | **Só para quem cuida do bot** (não aparece para os outros). Confere se há versão nova e instala agora. `!atualizar off` / `on` desliga ou liga a [atualização automática](#atualização-automática). |
@@ -81,7 +81,7 @@ O bot roda no seu computador ou servidor, conectado a um número de WhatsApp com
 - Também dá para **responder** a uma mensagem que tenha o link ou o vídeo com o comando.
 - `!som inteiro` / `!fig inteiro`: mantém a imagem toda (bordas transparentes) em vez de cortar.
 - Reações do bot: 🕒 na fila · ⏳ processando · 🔊 saiu com som · ✅ saiu sem som · ❌ erro.
-- Limites: até **10 segundos** por figurinha; vídeo enviado de até **16 MB** (por link, vídeos maiores funcionam: só o trecho é baixado).
+- Limites: figurinha **com som de até 30 segundos** (10 s se você não disser o fim do trecho); sem som, até 10 segundos; vídeo enviado de até **16 MB** (por link, vídeos maiores funcionam: só o trecho é baixado).
 
 ## Instalação
 
@@ -235,9 +235,10 @@ Quem cuida do bot manda `!erros` para ver os últimos erros, ou `!erros 3f9a1c` 
 |---|---|
 | `TAMANHO`, `RESOLUCAO`, `TRECHO` | Arquivo grande demais, resolução acima de 4K, trecho fora do vídeo |
 | `ARQUIVO-ILEGIVEL`, `ARQUIVO-VAZIO`, `SEM-VIDEO`, `SEM-IMAGEM` | Arquivo corrompido ou sem a mídia esperada |
-| `LIMITE-500KB`, `LIMITE-100KB`, `ANIMACAO` | Não coube no limite do WhatsApp, ou o vídeo é parado demais |
+| `LIMITE-1MB`, `LIMITE-500KB`, `LIMITE-100KB`, `ANIMACAO` | Não coube no limite do WhatsApp, ou o vídeo é parado demais |
 | `AUDIO`, `SOM-RECUSADO` | Não deu para extrair o áudio, ou o WhatsApp recusou a versão com som (a figurinha sai sem som) |
 | `LINK-BAIXAR`, `LINK-FOTOS`, `LINK-INVALIDO` | Problema com o link (privado, removido, post só de fotos) |
+| `LINK-BLOQUEADO` | O YouTube entregou o vídeo cortado e o `yt-dlp` não está instalado (veja Solução de problemas) |
 | `WA-DOWNLOAD` | Não conseguiu baixar a mídia do WhatsApp |
 | `ENVIO`, `ENVIO-REDE` | A figurinha ficou pronta, mas o envio falhou |
 | `REDE` | A internet falhou no meio |
@@ -267,7 +268,7 @@ Quem cuida do bot manda `!erros` para ver os últimos erros, ou `!erros 3f9a1c` 
 | `MAX_MESSAGES_PER_MINUTE` | `60` | Ritmo máximo de mensagens enviadas pelo bot. |
 | `DATA_DIR` | `./dados` | Pedidos pendentes, registro de erros, liberados, contatos e grupos (não compartilhe). |
 | `FFMPEG_PATH`, `FFPROBE_PATH` | PATH | Caminho do FFmpeg, se não estiver no PATH. |
-| `YTDLP_PATH` | PATH | `yt-dlp` opcional, usado como reserva se as bibliotecas JS falharem. |
+| `YTDLP_PATH` | PATH | `yt-dlp`, usado como reserva quando as bibliotecas JS falham ou o YouTube entrega o vídeo cortado. Recomendado para quem usa links do YouTube. |
 | `DEBUG` | `false` | Mostra cada mensagem recebida e o tempo de cada etapa (sem conteúdo nem números). |
 | `LOG_LEVEL` | `silent` | Logs internos do Baileys. |
 
@@ -279,7 +280,7 @@ flowchart LR
   B --> C[Decodifica 1x<br/>512 px · 15 qps]
   B --> D[Extrai o áudio<br/>Ogg/Opus]
   C --> E[Estima o tamanho<br/>com amostras]
-  E --> F[Codifica o WebP<br/>≤ 500 KB]
+  E --> F[Codifica o WebP<br/>≤ 1 MB com som]
   F --> G[Upload figurinha]
   D --> H[Upload áudio<br/>+ sidecar]
   G --> I[Mensagem de<br/>figurinha com som]
@@ -344,6 +345,9 @@ npm run check                                # tipos + testes (os testes usam o 
 
 ## Perguntas frequentes
 
+**Qual o tamanho máximo de uma figurinha com som?**
+O bot faz figurinhas com som de até **30 segundos** e 1 MB. Nos nossos testes (Android, novembro de 2026) o WhatsApp tocou até 60 segundos e 1,36 MB; quem cuida do bot pode subir o limite até 60 trocando `MAX_SOUND_SECONDS` em [`src/convert.ts`](src/convert.ts). Figurinha sem som segue o limite oficial: 10 segundos e 500 KB.
+
 **Como fazer figurinha com som no WhatsApp?**
 Rode este bot, mande um vídeo (ou um link do YouTube, TikTok ou Instagram) para o número dele com `!som` e use a figurinha que voltar: dá para reencaminhá-la para outras conversas.
 
@@ -351,7 +355,7 @@ Rode este bot, mande um vídeo (ou um link do YouTube, TikTok ou Instagram) para
 Está começando: desde novembro de 2026 o WhatsApp libera aos poucos, para algumas pessoas, a criação de figurinha com som a partir de um vídeo da galeria. O bot funciona para todo mundo agora e faz o que o app não faz: figurinha direto de link, escolha do trecho exato de vídeos longos e uso em grupo.
 
 **Como faço figurinha de um momento específico de um vídeo do YouTube?**
-Mande `!som 1:23 <link>` (começa em 1:23 e usa até 10 s) ou `!som 1:23-1:28 <link>` (só esse pedaço). Ou, no YouTube, use **Compartilhar › Começar em** e mande o link com `!som`. Só o trecho é baixado, então funciona até com vídeos de horas.
+Mande `!som 1:23 <link>` (começa em 1:23 e usa 10 s) ou `!som 1:23-1:45 <link>` (só esse pedaço, de até 30 s). Ou, no YouTube, use **Compartilhar › Começar em** e mande o link com `!som`. Só o trecho é baixado, então funciona até com vídeos de horas.
 
 **Funciona em grupo?**
 Sim. Qualquer participante pode mandar `!som` com um vídeo ou respondendo a um vídeo do grupo (se o grupo ou a pessoa estiver no `liberados.txt`).
@@ -371,6 +375,7 @@ Sim, o bot precisa estar rodando para responder. Se ficar fora do ar por pouco t
 |---|---|
 | "O FFmpeg instalado não tem o encoder…" | Instale um build completo do FFmpeg (veja Requisitos). |
 | QR não aparece | Abra http://localhost:3999 no navegador. |
+| `erro LINK-BLOQUEADO`, ou links do YouTube falhando | O YouTube bloqueia alguns vídeos para baixadores simples. Instale o **yt-dlp**, que o bot usa como reserva: Windows `winget install yt-dlp.yt-dlp`, macOS `brew install yt-dlp`, Linux/Termux `pip install -U yt-dlp`. Depois feche e abra o bot. Os instaladores de 1 clique já tentam instalar. |
 | Não dá para escanear o QR (o bot está no mesmo celular) | Ponha o número do bot em `PAIRING_NUMBER` no `.env`, apague a pasta `sessao/` e abra de novo: aparece um código para digitar no WhatsApp. |
 | Termux: `npm ci` falha compilando `canvas` ou `sharp` | Rode `bash iniciar-termux.sh` (ele instala sem esses pacotes opcionais), ou `npm ci --omit=peer --ignore-scripts`. |
 | Termux: o bot para com a tela apagada | Rode `termux-wake-lock` e tire o Termux da economia de bateria nas configurações do Android. |

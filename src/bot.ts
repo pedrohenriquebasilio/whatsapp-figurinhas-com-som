@@ -4,11 +4,12 @@ import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { createInterface, type Interface } from 'node:readline';
 import makeWASocket, {
-  DisconnectReason, downloadMediaMessage, jidDecode, normalizeMessageContent, useMultiFileAuthState,
+  DisconnectReason, downloadMediaMessage, jidDecode, jidNormalizedUser, normalizeMessageContent, useMultiFileAuthState,
   type WAMessage, type WASocket,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
+import { AllowFile, ContactStore, readJson, writeJson } from './allowlist.js';
 import {
   ADMIN_HELP_TEXT, allowedNumberWarnings, commandArgument, findMedia, findMessageLink, formatTime, HELP_TEXT, messageText,
   parseClip, parseCommand, parseFit, parseUpdateAction, phoneVariants, type UpdateAction,
@@ -37,7 +38,13 @@ const AUTH_DIR = process.env.AUTH_DIR || './sessao';
 const DATA_DIR = process.env.DATA_DIR || './dados';
 const QR_PORT = Number(process.env.QR_PORT || 3999);
 const numberList = (value: string | undefined) => (value ?? '').split(/[,;\s]+/).filter(n => /\d/.test(n));
-/** Números (DDI+DDD+número, só dígitos) que podem usar o bot. Vazio = qualquer pessoa. */
+/** Quem pode usar o bot (números, grupos, "contatos"), relido quando o arquivo muda. Ausente ou vazio = só o dono. */
+const ALLOW_FILE = new AllowFile(process.env.LIBERADOS_FILE || join(DATA_DIR, 'liberados.txt'));
+/** Contatos salvos na agenda do dono, para a entrada "contatos" do arquivo de liberados. */
+const contacts = new ContactStore(join(DATA_DIR, 'contatos.json'));
+/** Grupos do número ({jid: nome}), para achar o JID a pôr no arquivo de liberados. */
+const GROUPS_FILE = join(DATA_DIR, 'grupos.json');
+/** Números extras liberados, somados ao arquivo de liberados. */
 const ALLOWED_LIST = numberList(process.env.ALLOWED_NUMBERS);
 const ALLOWED = new Set(ALLOWED_LIST.flatMap(phoneVariants));
 /** Quem pode usar os comandos de dono (!atualizar, !erros), além do próprio número do bot. */
@@ -131,10 +138,19 @@ const isGroup = (jid: string | null | undefined) => !!jid?.endsWith('@g.us');
 /** Quem mandou, para os limites por pessoa (a mesma pessoa em grupos diferentes conta junto). */
 const personOf = (message: WAMessage) => message.key.fromMe ? 'eu' : (message.key.participant || message.key.remoteJid || '?');
 
+const senderJids = (message: WAMessage) => {
+  const key = message.key;
+  return isGroup(key.remoteJid) ? [key.participantAlt, key.participant] : [key.remoteJidAlt, key.remoteJid];
+};
+/** O @lid de quem mandou (sem aparelho), se a mensagem tiver. */
+const senderLid = (message: WAMessage) => {
+  const lid = senderJids(message).find(jid => jid?.endsWith('@lid'));
+  return lid ? jidNormalizedUser(lid) : undefined;
+};
+
 /** Telefone de quem mandou a mensagem, resolvendo o formato @lid quando preciso. */
 async function senderPhone(message: WAMessage): Promise<string | undefined> {
-  const key = message.key;
-  const candidates = isGroup(key.remoteJid) ? [key.participantAlt, key.participant] : [key.remoteJidAlt, key.remoteJid];
+  const candidates = senderJids(message);
   for (const jid of candidates) if (jid?.endsWith('@s.whatsapp.net')) return jidDecode(jid)?.user;
   const lid = candidates.find(jid => jid?.endsWith('@lid'));
   if (lid) {
@@ -166,6 +182,33 @@ function formatPhone(digits: string): string {
 }
 
 const groupNames = new Map<string, string>();
+/** Nome original de cada grupo do número, gravado em dados/grupos.json. */
+const groupSubjects = new Map(Object.entries(readJson<Record<string, string>>(GROUPS_FILE, {})));
+function rememberGroups(list: { id?: string | null; subject?: string | null }[]): void {
+  let changed = false;
+  for (const { id, subject } of list) {
+    if (!id || !subject || groupSubjects.get(id) === subject) continue;
+    groupSubjects.set(id, subject);
+    groupNames.set(id, plainName(subject) || 'grupo');
+    changed = true;
+  }
+  if (changed) writeJson(GROUPS_FILE, Object.fromEntries(groupSubjects));
+}
+
+type ContactInfo = { id?: string | null; lid?: string | null; phoneNumber?: string | null; name?: string | null };
+/** Guarda os contatos salvos na agenda (os que têm "name"), pelo número e pelo @lid. */
+async function rememberContacts(list: ContactInfo[]): Promise<void> {
+  for (const contact of list) {
+    if (!contact.name) continue;
+    const jids = [contact.id, contact.phoneNumber, contact.lid].filter((jid): jid is string => !!jid);
+    let phone = jids.find(jid => jid.endsWith('@s.whatsapp.net'));
+    const lid = jids.find(jid => jid.endsWith('@lid'));
+    if (!phone && lid) phone = await socket.signalRepository.lidMapping.getPNForLID(lid).catch(() => null) ?? undefined;
+    const digits = phone ? jidDecode(phone)?.user : undefined;
+    if (digits) contacts.add(digits);
+    if (lid) contacts.add(jidNormalizedUser(lid));
+  }
+}
 async function groupName(jid: string): Promise<string> {
   const cached = groupNames.get(jid);
   if (cached) return cached;
@@ -190,12 +233,21 @@ async function who(message: WAMessage): Promise<string> {
   return isGroup(jid) ? `${paint.cyan(await groupName(jid!))} · ${person}` : person;
 }
 
+/** Liberado pelo arquivo de liberados (+ ALLOWED_NUMBERS e ADMIN_NUMBERS). Recusado = ignorado em silêncio. */
 async function allowed(message: WAMessage): Promise<boolean> {
-  if (message.key.fromMe || !ALLOWED.size) return true;
+  if (message.key.fromMe) return true;
+  const entries = ALLOW_FILE.get();
+  const jid = message.key.remoteJid;
+  if (isGroup(jid) && entries.groups.has(jid!.toLowerCase())) return true;
   const phone = await senderPhone(message);
-  const ok = !!phone && (ALLOWED.has(phone) || ADMIN.has(phone));
-  if (!ok && DEBUG) log.debug(`recusado: remetente ${phone ? `…${phone.slice(-4)} (${phone.length} dígitos) não está em ALLOWED_NUMBERS` : 'sem número conhecido (só @lid, sem mapa para telefone)'}`);
-  return ok;
+  const variants = phone ? phoneVariants(phone) : [];
+  if (variants.some(v => entries.phones.has(v) || ALLOWED.has(v) || ADMIN.has(v))) return true;
+  if (entries.contacts) {
+    const lid = senderLid(message);
+    if (variants.some(v => contacts.has(v)) || (lid && contacts.has(lid))) return true;
+  }
+  if (DEBUG) log.debug(`recusado: remetente ${phone ? `…${phone.slice(-4)} (${phone.length} dígitos) não está em ${ALLOW_FILE.file}` : 'sem número conhecido (só @lid, sem mapa para telefone)'}`);
+  return false;
 }
 
 /** Todo envio passa pelo Pacer: em rajadas, as mensagens saem no ritmo seguro, na ordem. */
@@ -644,13 +696,20 @@ const WINDOW_HELP = [
 
 const row = (name: string, value: string) => `*${name}*${' '.repeat(Math.max(1, 13 - name.length))}${value}`;
 
+function allowSummary(): string {
+  const { phones, groups, contacts: withContacts } = ALLOW_FILE.get();
+  const parts = [phones.size && `${phones.size} número(s) (com variantes)`, groups.size && `${groups.size} grupo(s)`,
+    withContacts && `contatos (${contacts.size} salvos)`].filter(Boolean);
+  return parts.length ? parts.join(' · ') : 'só o dono';
+}
+
 /** Resumo do "status": tudo que não precisa ficar o tempo todo na tela. */
 function statusText(): string {
   return [
     row('Conexão', `${online ? 'online' : 'reconectando'} · aberto há ${formatAge(Math.round((Date.now() - stats.since) / 1000))}`),
     row('Feitas', `${stats.stickers} figurinha(s) · ${stats.failures} erro(s) desde que abriu`),
     row('Fila', `${queue.runningCount} fazendo · ${queue.waitingCount} esperando · até ${MAX_PARALLEL} ao mesmo tempo, ${MAX_PENDING} no total`),
-    row('Quem usa', `${ALLOWED.size ? `${ALLOWED_LIST.length} número(s) do ALLOWED_NUMBERS` : 'qualquer pessoa'}` +
+    row('Quem usa', `${allowSummary()} em ${ALLOW_FILE.file}${ALLOWED.size ? ` + ${ALLOWED_LIST.length} do ALLOWED_NUMBERS` : ''}` +
       `${ADMIN.size ? ` · ${ADMIN_LIST.length} dono(s) no ADMIN_NUMBERS` : ''}`),
     row('Atualização', autoUpdate ? 'automática (ao abrir e a cada 6 h)' : 'desligada (digite atualizar para instalar)'),
     row('Versão', `${VERSION} · Node ${process.versions.node} · FFmpeg ${FFMPEG_VERSION ?? 'não encontrado'}`),
@@ -827,6 +886,8 @@ async function connect(): Promise<void> {
       scheduleUpdates();
       listenTerminal();
       resumePending();
+      current.groupFetchAllParticipating().then(all => rememberGroups(Object.values(all)))
+        .catch(error => logError('não consegui listar os grupos', error, technicalText(error)));
     }
     if (connection === 'close' && !stopping && socket === current) {
       const status = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
@@ -854,6 +915,11 @@ async function connect(): Promise<void> {
       reconnectTimer = setTimeout(() => { connect().catch(error => logError('falha ao reconectar', error, technicalText(error))); }, delay);
     }
   });
+  current.ev.on('contacts.upsert', list => { void rememberContacts(list); });
+  current.ev.on('contacts.update', list => { void rememberContacts(list); });
+  current.ev.on('messaging-history.set', ({ contacts: list }) => { if (list?.length) void rememberContacts(list); });
+  current.ev.on('groups.upsert', list => rememberGroups(list));
+  current.ev.on('groups.update', list => rememberGroups(list));
   current.ev.on('messages.upsert', ({ messages, type }) => {
     for (const message of messages) {
       if (DEBUG) logArrival(type, message);
@@ -907,6 +973,7 @@ function reopenNote(): string | undefined {
 header(VERSION, reopenNote());
 const [problems, FFMPEG_VERSION] = await Promise.all([checkTools(), ffmpegVersion()]);
 for (const warning of allowedNumberWarnings(ALLOWED_LIST)) log.warn('ALLOWED_NUMBERS', warning);
+if (allowSummary() === 'só o dono' && !ALLOWED.size) log.warn(`ninguém liberado além do dono`, `ponha números, grupos ou "contatos" em ${ALLOW_FILE.file}`);
 if (problems.length) {
   log.fail('o bot não pode começar');
   lines(`${problems.map(p => `  - ${p}`).join('\n')}\n\n  Instale um FFmpeg completo:\n` +

@@ -4,20 +4,22 @@
  *   5511999998888          número (DDI + DDD + número; com/sem o 55 ou o 9 também vale)
  *   120363...@g.us         grupo: qualquer pessoa nele pode usar (os JIDs ficam em dados/grupos.json)
  *   contatos               qualquer número salvo na agenda do dono (dados/contatos.json)
- * Arquivo ausente ou vazio = só o próprio número do bot.
+ *   todos                  qualquer pessoa, no privado e em qualquer grupo
+ * Arquivo ausente ou vazio = só o próprio número do bot. A administração (ADMIN_NUMBERS) não passa por aqui.
  */
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { phoneVariants } from './commands.js';
 
-export type AllowEntries = { phones: Set<string>; groups: Set<string>; contacts: boolean };
+export type AllowEntries = { phones: Set<string>; groups: Set<string>; contacts: boolean; everyone: boolean };
 
 export function parseAllowList(text: string): AllowEntries {
-  const entries: AllowEntries = { phones: new Set(), groups: new Set(), contacts: false };
+  const entries: AllowEntries = { phones: new Set(), groups: new Set(), contacts: false, everyone: false };
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.replace(/#.*/, '').trim().toLowerCase();
     if (!line) continue;
-    if (line === 'contatos') entries.contacts = true;
+    if (line === 'todos') entries.everyone = true;
+    else if (line === 'contatos') entries.contacts = true;
     else if (line.endsWith('@g.us')) entries.groups.add(line);
     else for (const variant of phoneVariants(line)) entries.phones.add(variant);
   }

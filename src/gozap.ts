@@ -79,7 +79,7 @@ type Party = { jid?: string; lid?: string; name?: string };
 type AnyRecord = Record<string, unknown>;
 type MediaInfo = { kind: 'video' | 'image' | 'document'; mime: string; size: number; gif: boolean };
 
-/** Mensagem da GoZap já normalizada (aceita o formato do /message/find, o do SSE e o payload v2). */
+/** Mensagem da GoZap já normalizada (aceita o formato do /message/find e o payload v2). */
 export type GozapMessage = {
   id: string;
   chat: string;
@@ -160,7 +160,7 @@ export function normalizeMessage(raw: AnyRecord): GozapMessage | undefined {
     : mediaFromType(type, mime, size, !!mediaField?.gif || !!mediaField?.gifPlayback);
   const text = (str(raw.text) || str(raw.body) || content.caption).trim();
 
-  // Citação: v2 = objeto "quoted"; /message/find e SSE = campos quoted_* (e "quoted" com o ID).
+  // Citação: v2 = objeto "quoted"; /message/find = campos quoted_* (e "quoted" com o ID).
   const q = obj(raw.quoted);
   const quotedContent = contentMedia(obj(content.context?.quotedMessage));
   const quotedId = str(q?.id) || str(raw.quoted_message_id) || str(raw.quoted) || str(content.context?.stanzaId) || str(content.context?.stanzaID);
@@ -185,17 +185,22 @@ export function normalizeMessage(raw: AnyRecord): GozapMessage | undefined {
   };
 }
 
-/** Mensagens dentro de um evento do SSE. Só chegadas de mensagem: reações, edições, status de envio etc. ficam de fora. */
-export function eventMessages(eventName: string, payload: unknown): GozapMessage[] {
+/** Eventos do SSE que anunciam mensagem nova. Recibos (`messages_update`) e o resto não interessam. */
+const ARRIVAL_EVENTS = new Set(['messages', 'message', 'messages.received', 'messages.upsert', 'messages.resolved']);
+/** Marcas de "a própria instância mandou" (a resposta do bot também chega como `messages`). */
+const OWN_FLAGS = ['IsFromMe', 'fromMe', 'wasSentByApi', 'byApi'];
+
+/**
+ * O SSE só diz que pode ter chegado mensagem: quem busca o conteúdo é o `/message/find`, então não é preciso
+ * entender o formato do evento. Evento claramente da própria instância não conta. Na dúvida, conta (a busca é barata).
+ */
+export function isArrivalHint(eventName: string, payload: unknown): boolean {
   const body = obj(payload);
   const name = (str(body?.event) || eventName).toLowerCase();
-  if (!['messages', 'message', 'messages.received', 'messages.upsert', 'messages.resolved'].includes(name)) return [];
-  const data = body && 'data' in body ? body.data : payload;
-  const record = obj(data);
-  const list: unknown[] = Array.isArray(data) ? data : Array.isArray(record?.messages) ? record.messages : [obj(record?.message) ?? record];
-  return list.map(item => obj(item)).filter((item): item is AnyRecord => !!item)
-    .filter(item => !str(item.reaction) && normalizeType(str(item.messageType) || str(item.type)) !== 'reaction')
-    .map(normalizeMessage).filter((m): m is GozapMessage => !!m);
+  if (!ARRIVAL_EVENTS.has(name)) return false;
+  const data = obj(body && 'data' in body ? body.data : payload);
+  const info = obj(data?.Info);
+  return ![data, info].some(record => OWN_FLAGS.some(flag => record?.[flag] === true));
 }
 
 function waContent(media: MediaInfo | undefined, text: string, contextInfo?: proto.IContextInfo): proto.IMessage {
@@ -258,7 +263,8 @@ export class SeenStore {
 export type ListenHandlers = {
   /** O stream abriu (a cada conexão e reconexão). */
   onOpen: () => void;
-  onMessage: (message: GozapMessage) => void;
+  /** Pode ter chegado mensagem nova: hora de buscar no `/message/find`. Não traz o conteúdo. */
+  onArrival: () => void;
   /** O stream caiu ou não abriu; tenta de novo em `delayMs`. */
   onDown: (error: unknown, delayMs: number) => void;
 };
@@ -394,7 +400,7 @@ export class GozapClient {
         if (!response.ok || !response.body) throw await responseError('/sse', response);
         lastByte = Date.now();
         handlers.onOpen();
-        await this.readEvents(response.body, () => { lastByte = Date.now(); }, handlers.onMessage);
+        await this.readEvents(response.body, () => { lastByte = Date.now(); }, handlers.onArrival);
         failure = new GozapError('a GoZap fechou o stream');
       } catch (error) {
         // Abortado pelo vigia: o motivo é o stream mudo, não o "AbortError" genérico.
@@ -414,14 +420,14 @@ export class GozapClient {
   }
 
   /** Lê os quadros do SSE ("event:", "data:", linha em branco); comentários (": ping") só contam como sinal de vida. */
-  private async readEvents(body: ReadableStream<Uint8Array>, alive: () => void, onMessage: (m: GozapMessage) => void): Promise<void> {
+  private async readEvents(body: ReadableStream<Uint8Array>, alive: () => void, onArrival: () => void): Promise<void> {
     const decoder = new TextDecoder();
     let buffer = '', event = '', data: string[] = [];
     const dispatch = () => {
       if (data.length) {
         let payload: unknown;
         try { payload = JSON.parse(data.join('\n')); } catch { payload = undefined; }
-        if (payload !== undefined) for (const message of eventMessages(event || 'message', payload)) onMessage(message);
+        if (isArrivalHint(event || 'message', payload)) onArrival();
       }
       event = ''; data = [];
     };

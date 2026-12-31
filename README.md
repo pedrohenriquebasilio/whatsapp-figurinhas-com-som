@@ -254,8 +254,8 @@ Quem cuida do bot manda `!erros` para ver os últimos erros, ou `!erros 3f9a1c` 
 ## Pela API da GoZap
 
 Com `TRANSPORTE=gozap`, `GOZAP_URL` e `GOZAP_TOKEN` no `.env`, o bot não conecta como aparelho: o número fica na GoZap,
-as mensagens chegam pelo `GET /sse` (reconecta sozinho e, ao voltar, busca no `/message/find` o que chegou na queda) e as
-respostas saem por `/send/text`, `/message/react`, `/message/download` e `/send/sticker`. Diferenças: toda figurinha
+o `GET /sse` só avisa que chegou mensagem nova, e o bot busca o conteúdo no `POST /message/find` logo depois do aviso, a cada 15 s
+(rede de segurança, mesmo com o SSE caído) e ao reconectar. As respostas saem por `/send/text`, `/message/react`, `/message/download` e `/send/sticker`. Diferenças: toda figurinha
 animada vai até **5 s** (`!som 0:42` usa de 0:42 a 0:47; trecho maior é cortado); mensagens do próprio número são
 ignoradas, então os comandos de dono exigem `ADMIN_NUMBERS`; a entrada `contatos` do `liberados.txt` não funciona
 (números, grupos e `todos` sim). Os IDs já respondidos ficam em `DATA_DIR/gozap-vistas.json`.

@@ -89,7 +89,8 @@ const LATE_MS = 2 * 60_000;
 const LATE_TEXT = 'Desculpe a demora: eu estava fora do ar quando você mandou.';
 
 /**
- * TRANSPORTE=gozap: recebe pelo SSE e responde pela API HTTP da GoZap, sem abrir socket do Baileys.
+ * TRANSPORTE=gozap: o SSE avisa que chegou mensagem, a busca no /message/find traz o conteúdo, e as respostas saem
+ * pela API HTTP da GoZap. Nenhum socket do Baileys é aberto.
  * O token (GOZAP_TOKEN) vai só no header e nunca é mostrado.
  */
 const GOZAP = (process.env.TRANSPORTE || 'baileys').trim().toLowerCase() === 'gozap';
@@ -144,7 +145,7 @@ const queue = new FairQueue({
 // ---------------------------------------------------------------- utilidades
 
 const handled = new Set<string>();
-// Na GoZap só o ID: o SSE e o /message/find podem trazer a mesma conversa como telefone ou como @lid.
+// Na GoZap só o ID: o /message/find pode trazer a mesma conversa como telefone ou como @lid.
 const messageId = (message: WAMessage) => GOZAP ? message.key.id! : `${message.key.remoteJid}|${message.key.id}`;
 function firstTime(message: WAMessage): boolean {
   const id = messageId(message);
@@ -300,7 +301,8 @@ async function reply(message: WAMessage, text: string): Promise<void> {
 async function react(message: WAMessage, emoji: string): Promise<void> {
   if (!gozap) { await send(message.key.remoteJid!, { react: { text: emoji, key: message.key } }).catch(() => {}); return; }
   await pacer.wait();
-  await gozap.react(message.key.remoteJid!, message.key.id!, emoji, message.key.participant ?? undefined).catch(() => {});
+  await gozap.react(message.key.remoteJid!, message.key.id!, emoji, message.key.participant ?? undefined)
+    .catch(error => log.warn('não consegui pôr a reação na mensagem', technicalText(error)));
 }
 
 /** Aviso dispensável (limites): só sai se não foi dado há pouco para `key` e se o ritmo de envio permitir agora. */
@@ -1101,7 +1103,7 @@ async function connect(): Promise<void> {
   });
 }
 
-/** Mensagem que chegou pela GoZap (SSE ou busca de recuperação) → o mesmo caminho das do Baileys. */
+/** Mensagem que chegou pela busca no /message/find → o mesmo caminho das do Baileys. */
 function onGozapMessage(m: GozapMessage): void {
   // O que a própria instância mandou (as respostas do bot, inclusive) nunca é tratado: evita laço.
   if (m.fromMe || m.chat === 'status@broadcast') return;
@@ -1111,26 +1113,61 @@ function onGozapMessage(m: GozapMessage): void {
   onMessage(message).catch(error => reportError(error, 'ler mensagem'));
 }
 
-/** Busca no /message/find o que chegou desde `since` (a queda, ou MAX_MESSAGE_AGE_MINUTES ao abrir). */
-async function catchUp(since: number): Promise<void> {
-  try {
-    const messages = await gozap!.recent(since);
-    for (const m of messages) onGozapMessage(m);
-    if (DEBUG) log.debug(`recuperação: ${messages.length} mensagem(ns) desde ${new Date(since).toLocaleTimeString('pt-BR')}`);
-  } catch (error) {
-    log.warn('não consegui buscar o que chegou enquanto estava desconectado', technicalText(error));
-  }
+// Busca no /message/find: o aviso do SSE espera 300 ms para juntar avisos seguidos; a rede de segurança roda a cada 15 s.
+const FIND_DEBOUNCE_MS = 300;
+const FIND_EVERY_MS = 15_000;
+/** Cada busca começa 2 min antes da última bem-sucedida: a sobreposição cobre o que chegou enquanto a busca rodava. */
+const FIND_OVERLAP_MS = 2 * 60_000;
+let findTimer: ReturnType<typeof setTimeout> | undefined;
+let findRunning = false;
+let findAgain = false;
+let findFailing = false;
+/** Início da última busca bem-sucedida (undefined: ainda não houve). */
+let lastFindAt: number | undefined;
+/** IDs já entregues pela busca, com a hora da mensagem: a sobreposição entre buscas não entrega duas vezes. */
+const delivered = new Map<string, number>();
+
+/** Um aviso (do SSE, ao reconectar ou da rede de segurança): a busca roda daqui a pouco. */
+function askForMessages(): void {
+  findTimer ??= setTimeout(() => { findTimer = undefined; void findMessages(); }, FIND_DEBOUNCE_MS);
 }
 
-/** Modo GoZap: ouve o SSE para sempre (reconectando sozinho) e, a cada conexão, recupera o que chegou na queda. */
+/** Busca no /message/find o que chegou desde a última busca bem-sucedida. Uma por vez; aviso durante a busca faz rodar mais uma no fim. */
+async function findMessages(): Promise<void> {
+  if (findRunning) { findAgain = true; return; }
+  findRunning = true;
+  const startedAt = Date.now();
+  // Primeira busca: MAX_MESSAGE_AGE_MINUTES. Falha não avança o marco, então a próxima pega o mesmo trecho.
+  const since = lastFindAt === undefined ? startedAt - MAX_AGE_MINUTES * 60_000 : lastFindAt - FIND_OVERLAP_MS;
+  try {
+    const messages = await gozap!.recent(since);
+    for (const [id, at] of delivered) if (at < since) delivered.delete(id);
+    for (const m of messages) {
+      if (delivered.has(m.id)) continue;
+      delivered.set(m.id, m.timestamp);
+      onGozapMessage(m);
+    }
+    lastFindAt = startedAt;
+    if (findFailing) { findFailing = false; log.ok('a GoZap voltou a responder às buscas de mensagens'); }
+    if (DEBUG) log.debug(`busca: ${messages.length} mensagem(ns) desde ${new Date(since).toLocaleTimeString('pt-BR')}`);
+  } catch (error) {
+    // Aviso só na primeira falha seguida, e de novo quando voltar: não um a cada 15 s.
+    if (!findFailing) log.warn('não consigo buscar as mensagens na GoZap', `${technicalText(error)} · tento de novo a cada ${FIND_EVERY_MS / 1000} s`);
+    findFailing = true;
+  } finally {
+    findRunning = false;
+  }
+  if (findAgain) { findAgain = false; void findMessages(); }
+}
+
+/**
+ * Modo GoZap: o SSE só avisa que chegou mensagem (e reconectando sozinho). Quem traz o conteúdo é a busca no
+ * /message/find, que também roda a cada 15 s, com o SSE caído ou não.
+ */
 function connectGozap(): void {
-  let downSince: number | undefined;
+  setInterval(() => void findMessages(), FIND_EVERY_MS);
   void gozap!.listen({
     onOpen: () => {
-      const oldest = Date.now() - MAX_AGE_MINUTES * 60_000;
-      // Margem de 2 min antes da queda: o stream pode ter morrido em silêncio um pouco antes de notarmos.
-      const since = downSince === undefined ? oldest : Math.max(oldest, downSince - 2 * 60_000);
-      downSince = undefined;
       online = true;
       if (connectedOnce) log.ok('conectado de novo à GoZap');
       else {
@@ -1140,18 +1177,17 @@ function connectGozap(): void {
       scheduleUpdates();
       listenTerminal();
       resumePending();
-      void catchUp(since);
+      askForMessages();
     },
-    onMessage: onGozapMessage,
+    onArrival: askForMessages,
     onDown: (error, delayMs) => {
       if (stopping) return;
-      if (online) downSince = Date.now(); // nunca conectou: ao abrir, recupera MAX_MESSAGE_AGE_MINUTES inteiro
       online = false;
       if (error instanceof GozapError && error.status === 401) {
         const entry = errorLog.record(error, 'conexão GoZap', { status: 401 }, { code: 'GOZAP-TOKEN' });
         logError('a GoZap recusou o token (401) · confira GOZAP_TOKEN no .env', undefined, `erro GOZAP-TOKEN · ref ${entry.ref} · tento de novo em ${seconds(delayMs)}`);
       } else log.warn(`GoZap: conexão caiu (${technicalText(error)}) · tentando de novo em ${seconds(delayMs)}`,
-        delayMs >= 30_000 ? 'o que chegar nesse tempo será respondido quando voltar' : undefined);
+        delayMs >= 30_000 ? 'as mensagens novas continuam sendo buscadas a cada 15 s' : undefined);
     },
   });
 }

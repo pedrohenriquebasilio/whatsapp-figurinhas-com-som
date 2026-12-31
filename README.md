@@ -253,7 +253,7 @@ Quem cuida do bot manda `!erros` para ver os últimos erros, ou `!erros 3f9a1c` 
 
 | Variável | Padrão | Para quê |
 |---|---|---|
-| `LIBERADOS_FILE` | `DATA_DIR/liberados.txt` | Arquivo de quem pode usar o bot, relido a cada mensagem (sem reiniciar). Uma entrada por linha, `#` = comentário: número (`5511999998888`), grupo (`123…@g.us`, todos do grupo; os JIDs ficam em `DATA_DIR/grupos.json`) ou `contatos` (qualquer contato salvo na agenda, guardados em `DATA_DIR/contatos.json`). **Ausente ou vazio = só o número do bot.** Quem não está liberado é ignorado em silêncio. |
+| `LIBERADOS_FILE` | `DATA_DIR/liberados.txt` | Arquivo de quem pode usar o bot, relido a cada mensagem (sem reiniciar). Uma entrada por linha, `#` = comentário: número (`5511999998888`), grupo (`123…@g.us`, todos do grupo; os JIDs ficam em `DATA_DIR/grupos.json`) ou `contatos` (qualquer contato salvo na agenda, guardados em `DATA_DIR/contatos.json`) ou `todos` (qualquer pessoa, no privado e em qualquer grupo). **Ausente ou vazio = só o número do bot.** Quem não está liberado é ignorado em silêncio. |
 | `ALLOWED_NUMBERS` | vazio | Números extras liberados, somados ao arquivo (só dígitos, com DDI e DDD, separados por vírgula). Número brasileiro sem o 55, ou com/sem o 9 da frente, também é reconhecido. |
 | `ADMIN_NUMBERS` | vazio | Números de quem cuida do bot e pode usar o `!atualizar` (mesmo formato do `ALLOWED_NUMBERS`). O próprio número do bot sempre pode. |
 | `AUTO_UPDATE` | `true` | `false` desliga a [atualização automática](#atualização-automática). O `!atualizar off`/`on` muda esse valor. |

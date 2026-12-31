@@ -4,8 +4,8 @@ import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { createInterface, type Interface } from 'node:readline';
 import makeWASocket, {
-  DisconnectReason, downloadMediaMessage, jidDecode, jidNormalizedUser, normalizeMessageContent, useMultiFileAuthState,
-  type WAMessage, type WASocket,
+  DEFAULT_CONNECTION_CONFIG, DisconnectReason, downloadMediaMessage, fetchLatestWaWebVersion, jidDecode, jidNormalizedUser,
+  normalizeMessageContent, useMultiFileAuthState, type WAMessage, type WASocket, type WAVersion,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
@@ -46,6 +46,8 @@ const ALLOW_FILE = new AllowFile(process.env.LIBERADOS_FILE || join(DATA_DIR, 'l
 const contacts = new ContactStore(join(DATA_DIR, 'contatos.json'));
 /** Grupos do número ({jid: nome}), para achar o JID a pôr no arquivo de liberados. */
 const GROUPS_FILE = join(DATA_DIR, 'grupos.json');
+/** Última versão do WhatsApp Web que o servidor aceitou: usada quando a busca da versão atual falha. */
+const WA_VERSION_FILE = join(DATA_DIR, 'versao-wa.json');
 /** Números extras liberados, somados ao arquivo de liberados. */
 const ALLOWED_LIST = numberList(process.env.ALLOWED_NUMBERS);
 const ALLOWED = new Set(ALLOWED_LIST.flatMap(phoneVariants));
@@ -239,6 +241,7 @@ async function who(message: WAMessage): Promise<string> {
 async function allowed(message: WAMessage): Promise<boolean> {
   if (message.key.fromMe) return true;
   const entries = ALLOW_FILE.get();
+  if (entries.everyone) return true; // "todos": antes de descobrir número ou @lid, que podem não aparecer
   const jid = message.key.remoteJid;
   if (isGroup(jid) && entries.groups.has(jid!.toLowerCase())) return true;
   const phone = await senderPhone(message);
@@ -710,9 +713,9 @@ const WINDOW_HELP = [
 const row = (name: string, value: string) => `*${name}*${' '.repeat(Math.max(1, 13 - name.length))}${value}`;
 
 function allowSummary(): string {
-  const { phones, groups, contacts: withContacts } = ALLOW_FILE.get();
-  const parts = [phones.size && `${phones.size} número(s) (com variantes)`, groups.size && `${groups.size} grupo(s)`,
-    withContacts && `contatos (${contacts.size} salvos)`].filter(Boolean);
+  const { phones, groups, contacts: withContacts, everyone } = ALLOW_FILE.get();
+  const parts = [everyone && 'todos', phones.size && `${phones.size} número(s) (com variantes)`,
+    groups.size && `${groups.size} grupo(s)`, withContacts && `contatos (${contacts.size} salvos)`].filter(Boolean);
   return parts.length ? parts.join(' · ') : 'só o dono';
 }
 
@@ -875,10 +878,35 @@ function showQr(qr: string): void {
   qrcode.generate(qr, { small: true }, code => lines(code));
 }
 
+const isWAVersion = (value: unknown): value is WAVersion =>
+  Array.isArray(value) && value.length === 3 && value.every(part => Number.isInteger(part));
+
+/**
+ * Versão do WhatsApp Web para o handshake. O servidor recusa versões aposentadas (405 "Connection Failure"), então a
+ * atual é buscada a cada conexão. Sem resposta confiável (isLatest), usa a última que deu certo ou a embutida no Baileys.
+ */
+async function waVersion(): Promise<WAVersion> {
+  const latest = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10_000) }).catch(() => undefined);
+  if (latest?.isLatest) {
+    writeJson(WA_VERSION_FILE, latest.version);
+    return latest.version;
+  }
+  const saved = readJson<unknown>(WA_VERSION_FILE, null);
+  if (isWAVersion(saved)) {
+    log.warn('não consegui buscar a versão do WhatsApp', 'usando a última que funcionou');
+    return saved;
+  }
+  log.warn('não consegui buscar a versão do WhatsApp', 'usando a versão embutida no Baileys');
+  return DEFAULT_CONNECTION_CONFIG.version;
+}
+
 async function connect(): Promise<void> {
   await mkdir(AUTH_DIR, { recursive: true });
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const current = makeWASocket({ auth: state, logger, markOnlineOnConnect: false, syncFullHistory: false });
+  const version = await waVersion();
+  // A busca leva alguns segundos: se o bot foi desligado enquanto isso, não abre a conexão.
+  if (stopping) return;
+  const current = makeWASocket({ auth: state, version, logger, markOnlineOnConnect: false, syncFullHistory: false });
   socket = current;
   current.ev.on('creds.update', () => { saveCreds().catch(error => logError('não consegui salvar a sessão do WhatsApp', error, technicalText(error))); });
   current.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
@@ -922,7 +950,7 @@ async function connect(): Promise<void> {
       online = false;
       // "restartRequired" é a troca normal de conexão logo depois de escanear o QR: não é queda.
       if (status !== DisconnectReason.restartRequired)
-        log.warn(`conexão caiu · tentando de novo em ${seconds(delay)}`,
+        log.warn(`conexão caiu${status ? ` (código ${status})` : ''} · tentando de novo em ${seconds(delay)}`,
           reconnectAttempt > 3 ? 'confira a internet; o que chegar nesse tempo será respondido quando voltar' : undefined);
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(() => { connect().catch(error => logError('falha ao reconectar', error, technicalText(error))); }, delay);

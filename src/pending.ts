@@ -20,6 +20,8 @@ export type PendingJob = {
   sentAt: number;
   /** Quantas vezes o pedido já começou (sobe a cada reinício do bot com ele pendente). */
   attempts: number;
+  /** Quantas vezes foi adiado porque a API (GoZap) estava fora do ar. */
+  deferrals?: number;
 };
 
 /** Só o necessário da mensagem: chave, conteúdo, horário e nome. */

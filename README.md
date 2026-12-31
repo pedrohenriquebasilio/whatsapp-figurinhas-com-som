@@ -247,12 +247,25 @@ Quem cuida do bot manda `!erros` para ver os últimos erros, ou `!erros 3f9a1c` 
 | `DISCO-CHEIO`, `MEMORIA` | Falta espaço ou memória no computador do bot |
 | `TRAVOU` | O pedido derrubou o bot duas vezes e foi abandonado |
 | `SESSAO-DESCONECTADA`, `SESSAO-DUPLICADA`, `NUMERO-BLOQUEADO` | Problemas de conexão que reabrir não resolve |
+| `GOZAP-FORA`, `GOZAP-TOKEN`, `GOZAP` | Modo GoZap: instância fora do ar (o pedido é adiado e refeito antes de virar erro), token recusado, ou pedido recusado pela API |
+| `ENVIO-INCERTO` | Modo GoZap: a API não confirmou o envio da figurinha; o bot não repete para não duplicar |
 | `INTERNO` | Erro não previsto: veja os detalhes com `!erros <ref>` |
+
+## Pela API da GoZap
+
+Com `TRANSPORTE=gozap`, `GOZAP_URL` e `GOZAP_TOKEN` no `.env`, o bot não conecta como aparelho: o número fica na GoZap,
+as mensagens chegam pelo `GET /sse` (reconecta sozinho e, ao voltar, busca no `/message/find` o que chegou na queda) e as
+respostas saem por `/send/text`, `/message/react`, `/message/download` e `/send/sticker`. Diferenças: toda figurinha
+animada vai até **5 s** (`!som 0:42` usa de 0:42 a 0:47; trecho maior é cortado); mensagens do próprio número são
+ignoradas, então os comandos de dono exigem `ADMIN_NUMBERS`; a entrada `contatos` do `liberados.txt` não funciona
+(números, grupos e `todos` sim). Os IDs já respondidos ficam em `DATA_DIR/gozap-vistas.json`.
 
 ## Configuração (`.env`)
 
 | Variável | Padrão | Para quê |
 |---|---|---|
+| `TRANSPORTE` | `baileys` | `gozap` = usa a [API da GoZap](#pela-api-da-gozap) em vez de conectar como aparelho. |
+| `GOZAP_URL`, `GOZAP_TOKEN` | vazio | Endereço da API e token da instância (header `token`; nunca aparece no log). Obrigatórios com `TRANSPORTE=gozap`. |
 | `LIBERADOS_FILE` | `DATA_DIR/liberados.txt` | Arquivo de quem pode usar o bot, relido a cada mensagem (sem reiniciar). Uma entrada por linha, `#` = comentário: número (`5511999998888`), grupo (`123…@g.us`, todos do grupo; os JIDs ficam em `DATA_DIR/grupos.json`) ou `contatos` (qualquer contato salvo na agenda, guardados em `DATA_DIR/contatos.json`) ou `todos` (qualquer pessoa, no privado e em qualquer grupo). **Ausente ou vazio = só o número do bot.** Quem não está liberado é ignorado em silêncio. |
 | `ALLOWED_NUMBERS` | vazio | Números extras liberados, somados ao arquivo (só dígitos, com DDI e DDD, separados por vírgula). Número brasileiro sem o 55, ou com/sem o 9 da frente, também é reconhecido. |
 | `ADMIN_NUMBERS` | vazio | Números de quem cuida do bot e pode usar o `!atualizar` (mesmo formato do `ALLOWED_NUMBERS`). O próprio número do bot sempre pode. |

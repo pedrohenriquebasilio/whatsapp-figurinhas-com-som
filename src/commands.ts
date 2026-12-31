@@ -16,35 +16,45 @@ const ALIASES: Record<string, Command> = {
  * Menu do !ajuda, no formato do WhatsApp: *negrito*, _itálico_, `código` e "> " para citação.
  * Curto e em blocos, para dar para bater o olho no celular.
  */
-export const HELP_TEXT = [
-  '🔊 *FIGURINHAS COM SOM*',
-  '_Transformo vídeos em figurinhas que tocam o áudio._',
-  '',
-  '*COMO USAR*',
-  '🎬 Vídeo ou GIF com a legenda `!som`',
-  '      → figurinha animada *com som*',
-  '🖼️ Foto, vídeo ou GIF com a legenda `!fig`',
-  '      → figurinha comum, sem som',
-  '↩️ Já mandou? Responda à mídia com o comando.',
-  '',
-  '*DIRETO DO LINK* 🔗',
-  '`!som https://youtu.be/...`',
-  '_Funciona com YouTube, TikTok e Instagram._',
-  '',
-  '*ESCOLHA O TRECHO* ✂️',
-  '`!som 0:42` → começa em 0:42 (10 s)',
-  '`!som 0:42-1:05` → só esse pedaço (até 30 s com som)',
-  '_Vale para vídeo e link. Link do YouTube com ?t= já começa no ponto certo._',
-  '',
-  '*IMAGEM INTEIRA* 🔲',
-  '`!som inteiro` ou `!fig inteiro` → não corta as bordas',
-  '',
-  '*LIMITES*',
-  '⏱️ com som até 30 s · sem som até 10 s · 📦 arquivo até 16 MB',
-  '',
-  '*O QUE AS REAÇÕES QUEREM DIZER*',
-  '🕒 na fila · ⏳ fazendo · 🔊 com som · ✅ pronta · ❌ deu erro',
-].join('\n');
+function buildHelp(maxSeconds?: number): string {
+  return [
+    '🔊 *FIGURINHAS COM SOM*',
+    '_Transformo vídeos em figurinhas que tocam o áudio._',
+    '',
+    '*COMO USAR*',
+    '🎬 Vídeo ou GIF com a legenda `!som`',
+    '      → figurinha animada *com som*',
+    '🖼️ Foto, vídeo ou GIF com a legenda `!fig`',
+    '      → figurinha comum, sem som',
+    '↩️ Já mandou? Responda à mídia com o comando.',
+    '',
+    '*DIRETO DO LINK* 🔗',
+    '`!som https://youtu.be/...`',
+    '_Funciona com YouTube, TikTok e Instagram._',
+    '',
+    '*ESCOLHA O TRECHO* ✂️',
+    ...(maxSeconds
+      ? [`\`!som 0:42\` → começa em 0:42 (${maxSeconds} s)`, `\`!som 0:42-0:45\` → só esse pedaço (até ${maxSeconds} s)`]
+      : ['`!som 0:42` → começa em 0:42 (10 s)', '`!som 0:42-1:05` → só esse pedaço (até 30 s com som)']),
+    '_Vale para vídeo e link. Link do YouTube com ?t= já começa no ponto certo._',
+    '',
+    '*IMAGEM INTEIRA* 🔲',
+    '`!som inteiro` ou `!fig inteiro` → não corta as bordas',
+    '',
+    '*LIMITES*',
+    maxSeconds
+      ? `⏱️ até ${maxSeconds} s, com ou sem som · 📦 arquivo até 16 MB`
+      : '⏱️ com som até 30 s · sem som até 10 s · 📦 arquivo até 16 MB',
+    '',
+    '*O QUE AS REAÇÕES QUEREM DIZER*',
+    '🕒 na fila · ⏳ fazendo · 🔊 com som · ✅ pronta · ❌ deu erro',
+  ].join('\n');
+}
+
+export const HELP_TEXT = buildHelp();
+
+/** Ajuda quando toda figurinha animada vai até `maxSeconds` (pela API da GoZap, 5 s). */
+export const shortHelpText = (maxSeconds: number) => buildHelp(maxSeconds);
 
 /** Parte da ajuda que só aparece para quem cuida do bot (o próprio número do bot e o `ADMIN_NUMBERS`). */
 export const ADMIN_HELP_TEXT = [

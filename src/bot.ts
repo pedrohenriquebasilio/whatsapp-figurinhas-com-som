@@ -12,11 +12,13 @@ import qrcode from 'qrcode-terminal';
 import { AllowFile, ContactStore, readJson, writeJson } from './allowlist.js';
 import {
   ADMIN_HELP_TEXT, allowedNumberWarnings, commandArgument, findMedia, findMessageLink, formatTime, HELP_TEXT, messageText,
-  parseClip, parseCommand, parseFit, parseUpdateAction, phoneVariants, type UpdateAction,
+  parseClip, parseCommand, parseFit, parseUpdateAction, phoneVariants, shortHelpText, type UpdateAction,
 } from './commands.js';
 import {
-  createAnimatedSticker, createStaticSticker, DEFAULT_SECONDS, MAX_INPUT_BYTES, MAX_SECONDS, MAX_SOUND_SECONDS, type StickerResult,
+  createAnimatedSticker, createStaticSticker, createStickerVideo, DEFAULT_SECONDS, MAX_INPUT_BYTES, MAX_SECONDS, MAX_SOUND_SECONDS,
+  type StickerResult, type StickerVideo,
 } from './convert.js';
+import { GOZAP_STICKER_SECONDS, GozapClient, GozapError, SeenStore, toWAMessage, type GozapMessage } from './gozap.js';
 import {
   classifyError, DownloadError, errorFooter, ErrorLog, formatErrorDetail, formatErrorList, SendError, technicalText,
   type ErrorContext,
@@ -86,6 +88,19 @@ const JOB_TIMEOUT_MS = 3 * 60_000;  // tempo máximo de um pedido
 const LATE_MS = 2 * 60_000;
 const LATE_TEXT = 'Desculpe a demora: eu estava fora do ar quando você mandou.';
 
+/**
+ * TRANSPORTE=gozap: recebe pelo SSE e responde pela API HTTP da GoZap, sem abrir socket do Baileys.
+ * O token (GOZAP_TOKEN) vai só no header e nunca é mostrado.
+ */
+const GOZAP = (process.env.TRANSPORTE || 'baileys').trim().toLowerCase() === 'gozap';
+const GOZAP_URL = (process.env.GOZAP_URL ?? '').trim();
+const GOZAP_TOKEN = (process.env.GOZAP_TOKEN ?? '').trim();
+const gozap = GOZAP && GOZAP_URL && GOZAP_TOKEN ? new GozapClient(GOZAP_URL, GOZAP_TOKEN) : undefined;
+/** Mensagens já tratadas no modo GoZap, em disco: nada é respondido duas vezes, nem depois de reiniciar. */
+const seen = GOZAP ? new SeenStore(join(DATA_DIR, 'gozap-vistas.json'), Math.max(24 * 60, MAX_AGE_MINUTES * 2) * 60_000) : undefined;
+/** Ajuda conforme o transporte: pela GoZap toda figurinha animada vai até 5 s. */
+const HELP = GOZAP ? shortHelpText(GOZAP_STICKER_SECONDS) : HELP_TEXT;
+
 const logger = pino({ level: process.env.LOG_LEVEL || 'silent' });
 let socket: WASocket;
 let reconnectAttempt = 0;
@@ -129,11 +144,13 @@ const queue = new FairQueue({
 // ---------------------------------------------------------------- utilidades
 
 const handled = new Set<string>();
-const messageId = (message: WAMessage) => `${message.key.remoteJid}|${message.key.id}`;
+// Na GoZap só o ID: o SSE e o /message/find podem trazer a mesma conversa como telefone ou como @lid.
+const messageId = (message: WAMessage) => GOZAP ? message.key.id! : `${message.key.remoteJid}|${message.key.id}`;
 function firstTime(message: WAMessage): boolean {
   const id = messageId(message);
-  if (handled.has(id)) return false;
+  if (handled.has(id) || seen?.has(id)) return false;
   handled.add(id);
+  seen?.add(id);
   if (handled.size > 5000) handled.delete(handled.values().next().value!);
   return true;
 }
@@ -157,7 +174,7 @@ async function senderPhone(message: WAMessage): Promise<string | undefined> {
   const candidates = senderJids(message);
   for (const jid of candidates) if (jid?.endsWith('@s.whatsapp.net')) return jidDecode(jid)?.user;
   const lid = candidates.find(jid => jid?.endsWith('@lid'));
-  if (lid) {
+  if (lid && !GOZAP) {
     const pn = await socket.signalRepository.lidMapping.getPNForLID(lid).catch(() => null);
     if (pn) return jidDecode(pn)?.user;
   }
@@ -216,6 +233,7 @@ async function rememberContacts(list: ContactInfo[]): Promise<void> {
 async function groupName(jid: string): Promise<string> {
   const cached = groupNames.get(jid);
   if (cached) return cached;
+  if (GOZAP) return plainName(groupSubjects.get(jid)) || 'grupo';
   const name = plainName(await socket.groupMetadata(jid).then(meta => meta.subject).catch(() => '')) || 'grupo';
   groupNames.set(jid, name);
   return name;
@@ -261,18 +279,34 @@ async function send(...args: Parameters<WASocket['sendMessage']>) {
   return socket.sendMessage(...args);
 }
 
+/**
+ * Para onde a GoZap manda a resposta: no privado, o telefone de quem mandou (a conversa pode vir como @lid);
+ * em grupo, o próprio grupo.
+ */
+const gozapTarget = (message: WAMessage) =>
+  isGroup(message.key.remoteJid) ? message.key.remoteJid! : (message.key.remoteJidAlt?.endsWith('@s.whatsapp.net') ? message.key.remoteJidAlt : message.key.remoteJid!);
+
+/** Texto citando a mensagem, sem passar pelo Pacer (quem chama já esperou a vez). */
+function sendText(message: WAMessage, text: string): Promise<unknown> {
+  if (gozap) return gozap.sendText(gozapTarget(message), text, message.key.id ?? undefined);
+  return socket.sendMessage(message.key.remoteJid!, { text }, { quoted: message });
+}
+
 async function reply(message: WAMessage, text: string): Promise<void> {
-  await send(message.key.remoteJid!, { text }, { quoted: message }).catch(error => log.warn('não consegui responder', technicalText(error)));
+  await pacer.wait();
+  await sendText(message, text).catch(error => log.warn('não consegui responder', technicalText(error)));
 }
 
 async function react(message: WAMessage, emoji: string): Promise<void> {
-  await send(message.key.remoteJid!, { react: { text: emoji, key: message.key } }).catch(() => {});
+  if (!gozap) { await send(message.key.remoteJid!, { react: { text: emoji, key: message.key } }).catch(() => {}); return; }
+  await pacer.wait();
+  await gozap.react(message.key.remoteJid!, message.key.id!, emoji, message.key.participant ?? undefined).catch(() => {});
 }
 
 /** Aviso dispensável (limites): só sai se não foi dado há pouco para `key` e se o ritmo de envio permitir agora. */
 async function notice(message: WAMessage, key: string, text: string): Promise<boolean> {
   if (!noticeLimiter.hit(key) || !pacer.tryTake()) return false;
-  await socket.sendMessage(message.key.remoteJid!, { text }, { quoted: message }).catch(() => {});
+  await sendText(message, text).catch(() => {});
   return true;
 }
 
@@ -290,6 +324,15 @@ async function retryOnce<T>(work: () => Promise<T>, label: string): Promise<T> {
 }
 
 async function download(source: WAMessage): Promise<Buffer> {
+  if (gozap) {
+    try { return await gozap.download(source.key.id!, MAX_INPUT_BYTES); }
+    catch (error) {
+      if (error instanceof GozapError && (error.code === 'too_large' || error.status === 413)) throw new ConversionError('O arquivo passa de 16 MB.', 'TAMANHO');
+      // Instância fora do ar fica como está (o pedido é adiado); o resto é falha de download.
+      if (error instanceof GozapError && error.retryable) throw error;
+      throw new DownloadError(technicalText(error), { cause: error });
+    }
+  }
   try {
     const buffer = await retryOnce(() => downloadMediaMessage(source, 'buffer',
       { options: { signal: AbortSignal.timeout(60_000) } }, { logger, reuploadRequest: socket.updateMediaMessage }), 'Download');
@@ -327,7 +370,22 @@ function reportError(error: unknown, where: string, options: ReportOptions = {})
 
 // ---------------------------------------------------------------- pedidos
 
+/** GoZap: falha em que o envio pode ter saído (não repetir) ou em que nada saiu e a instância está fora (adiar o pedido). */
+const gozapUnsure = (error: unknown) => error instanceof GozapError && (error.ambiguous || error.retryable);
+
 async function sendPlainSticker(message: WAMessage, result: StickerResult): Promise<void> {
+  if (gozap) {
+    // Sem retryOnce: o cliente só repete o que com certeza não saiu, para a figurinha não chegar duas vezes.
+    await pacer.wait();
+    try {
+      await gozap.sendSticker(gozapTarget(message), result.sticker, 'image/webp',
+        { withAudio: false, packName: STICKER_META.packName, publisher: STICKER_META.publisher });
+    } catch (error) {
+      if (gozapUnsure(error)) throw error;
+      throw new SendError(technicalText(error), { cause: error });
+    }
+    return;
+  }
   try {
     await retryOnce(() => send(message.key.remoteJid!,
       { sticker: result.sticker, isAnimated: result.animated, width: 512, height: 512 }, { quoted: message }), 'Envio da figurinha');
@@ -365,15 +423,40 @@ async function trySoundSticker(message: WAMessage, media: { gif: boolean }, resu
   }
 }
 
+/**
+ * GoZap: manda o MP4 com `with_audio` (a GoZap monta a figurinha com som). Se ela recusar, devolve o aviso e a
+ * figurinha sai sem som. Resposta ambígua ou instância fora do ar sobem como erro: mandar sem som logo em seguida
+ * poderia duplicar a figurinha.
+ */
+async function tryGozapSoundSticker(message: WAMessage, media: { gif: boolean }, video: StickerVideo,
+  context: ErrorContext): Promise<{ sent: boolean; notice?: string; issue?: string }> {
+  if (!video.hasAudio) return { sent: false, notice: media.gif ? 'GIF não tem som, então mandei sem som.' : 'Esse vídeo não tem áudio, então mandei sem som.' };
+  if (video.audioSilent) return { sent: false, notice: 'O áudio desse vídeo está mudo, então mandei sem som.' };
+  await pacer.wait();
+  try {
+    await gozap!.sendSticker(gozapTarget(message), video.video, 'video/mp4',
+      { withAudio: true, packName: STICKER_META.packName, publisher: STICKER_META.publisher });
+    return { sent: true };
+  } catch (error) {
+    if (gozapUnsure(error)) throw error;
+    const { footer, code, ref } = reportError(new SendError(technicalText(error), { cause: error }), '!som (envio com som)',
+      { context, code: 'SOM-RECUSADO', silent: true });
+    return { sent: false, notice: `O WhatsApp recusou a versão com som, então mandei sem som. ${footer}`, issue: `${code} · ref ${ref}` };
+  }
+}
+
 async function linkDownload(link: FoundLink, maxBytes: number, clip: LinkClip) {
   return downloadFromLink(link, { maxBytes, clip, log: DEBUG ? m => log.debug(`link: ${m}`) : undefined });
 }
 
 /** Aviso sobre o trecho usado ("Usei de 0:42 a 0:52."), quando não foi o vídeo inteiro desde o começo. */
-function clipNotice(result: StickerResult, startOffset: number, explicit: boolean): string | undefined {
+function clipNotice(result: Pick<StickerResult, 'startSeconds' | 'clipSeconds' | 'durationMs' | 'trimmed'>, startOffset: number,
+  explicit: boolean, cut = false): string | undefined {
   const start = startOffset + (result.startSeconds ?? 0);
   const end = start + (result.clipSeconds ?? result.durationMs / 1000);
-  if (explicit || start > 0) return `Usei o trecho de ${formatTime(start)} a ${formatTime(end)}.`;
+  const limit = cut ? ` (a figurinha vai até ${GOZAP_STICKER_SECONDS} s)` : '';
+  if (explicit || start > 0) return `Usei o trecho de ${formatTime(start)} a ${formatTime(end)}${limit}.`;
+  if (result.trimmed && GOZAP) return `Usei só os primeiros ${GOZAP_STICKER_SECONDS} segundos (o máximo). Para outro trecho, mande por exemplo *!som 0:42*.`;
   if (result.trimmed) return `Usei só os primeiros ${DEFAULT_SECONDS} segundos. Para outro trecho, mande por exemplo *!som 0:42*; ` +
     `para mais tempo (até ${MAX_SOUND_SECONDS} s com som), *!som 0:42-1:05*.`;
   return undefined;
@@ -409,7 +492,11 @@ async function handle(job: PendingJob): Promise<void> {
   const linkStart = link?.platform === 'youtube' ? youtubeStart(link.url) : undefined;
   const clip = parsedClip ?? (linkStart ? { start: linkStart } : undefined);
   // Sem pedir o fim do trecho, saem 10 s. Pedindo, vai até 30 s com som (figurinha comum continua em 10 s).
-  const clipSeconds = Math.min(command === 'som' ? MAX_SOUND_SECONDS : MAX_SECONDS, clip?.seconds ?? DEFAULT_SECONDS);
+  // Pela GoZap toda figurinha animada vai até 5 s: trecho maior é cortado.
+  const clipSeconds = GOZAP
+    ? Math.min(GOZAP_STICKER_SECONDS, clip?.seconds ?? GOZAP_STICKER_SECONDS)
+    : Math.min(command === 'som' ? MAX_SOUND_SECONDS : MAX_SECONDS, clip?.seconds ?? DEFAULT_SECONDS);
+  const cut = GOZAP && (clip?.seconds ?? 0) > GOZAP_STICKER_SECONDS;
 
   const started = performance.now();
   const delayMs = Date.now() - job.sentAt;
@@ -455,37 +542,53 @@ async function handle(job: PendingJob): Promise<void> {
       return;
     }
 
-    // O áudio fica pronto bem antes da imagem: já começa a subir enquanto o vídeo é convertido.
-    let uploadedAudio: UploadedAudio | undefined;
-    let result = await createAnimatedSticker(input, {
-      fit, meta: STICKER_META, withAudio: command === 'som',
-      startSeconds: (clip?.start ?? 0) - startOffset, maxSeconds: clipSeconds,
-      onStep: DEBUG ? (step, ms) => steps.push(`${step} ${Math.round(ms)}ms`) : undefined,
-      onAudio: command === 'som' ? audio => { uploadedAudio = uploadStickerAudio(socket, audio); uploadedAudio.catch(() => {}); } : undefined,
-    });
-    if (expired) return;
-    const clipText = clipNotice(result, startOffset, !!parsedClip);
-    if (clipText) notices.push(clipText);
-
-    const t1 = performance.now();
+    const startSeconds = (clip?.start ?? 0) - startOffset;
+    const onStep = DEBUG ? (step: string, ms: number) => steps.push(`${step} ${Math.round(ms)}ms`) : undefined;
+    let result: StickerResult | undefined;
+    let t1: number;
     let withSound = false;
     let soundIssue: string | undefined;
-    if (command === 'som') {
-      const sound = await trySoundSticker(message, { gif: media?.gif ?? false }, result, uploadedAudio, context);
+    if (gozap && command === 'som') {
+      // GoZap: MP4 curto com o áudio; a própria GoZap monta a figurinha com som.
+      const video = await createStickerVideo(input, { fit, startSeconds, maxSeconds: clipSeconds });
+      if (expired) return;
+      const clipText = clipNotice(video, startOffset, !!parsedClip, cut);
+      if (clipText) notices.push(clipText);
+      t1 = performance.now();
+      const sound = await tryGozapSoundSticker(message, { gif: media?.gif ?? false }, video, context);
       withSound = sound.sent;
       soundIssue = sound.issue;
       if (sound.notice) notices.push(sound.notice);
+    } else {
+      // O áudio fica pronto bem antes da imagem: já começa a subir enquanto o vídeo é convertido.
+      let uploadedAudio: UploadedAudio | undefined;
+      const sound = command === 'som' && !gozap;
+      result = await createAnimatedSticker(input, {
+        fit, meta: STICKER_META, withAudio: sound, startSeconds, maxSeconds: clipSeconds, onStep,
+        onAudio: sound ? audio => { uploadedAudio = uploadStickerAudio(socket, audio); uploadedAudio.catch(() => {}); } : undefined,
+      });
+      if (expired) return;
+      const clipText = clipNotice(result, startOffset, !!parsedClip, cut);
+      if (clipText) notices.push(clipText);
+      t1 = performance.now();
+      if (sound) {
+        const attempt = await trySoundSticker(message, { gif: media?.gif ?? false }, result, uploadedAudio, context);
+        withSound = attempt.sent;
+        soundIssue = attempt.issue;
+        if (attempt.notice) notices.push(attempt.notice);
+      }
     }
-    if (!withSound && result.soundOnly) {
+    if (!withSound && (!result || result.soundOnly)) {
       // Foi feita nos limites da figurinha com som (até 30 s, 1 MB) e o som não pôde ir: a figurinha comum só
       // aceita 10 s e 500 KB, então converte de novo nesses limites.
+      // (Na GoZap, é a primeira e única conversão em WebP, também em até 5 s.)
       result = await createAnimatedSticker(input, {
-        fit, meta: STICKER_META, startSeconds: (clip?.start ?? 0) - startOffset, maxSeconds: Math.min(clipSeconds, MAX_SECONDS),
+        fit, meta: STICKER_META, startSeconds, maxSeconds: Math.min(clipSeconds, MAX_SECONDS), onStep: gozap ? onStep : undefined,
       });
       if (expired) return;
       if (clipSeconds > MAX_SECONDS) notices.push(`Sem som a figurinha vai só até ${MAX_SECONDS} segundos.`);
     }
-    if (!withSound) await sendPlainSticker(message, result);
+    if (!withSound) await sendPlainSticker(message, result!);
     steps.push(`enviar ${Math.round(performance.now() - t1)}ms`);
     void react(message, withSound ? '🔊' : '✅');
     if (notices.length) await reply(message, notices.join('\n'));
@@ -503,6 +606,13 @@ async function handle(job: PendingJob): Promise<void> {
     await withTimeout(work(), JOB_TIMEOUT_MS);
   } catch (error) {
     if (error instanceof TimeoutError) expired = true;
+    // GoZap fora do ar (nada foi enviado): o pedido fica guardado e é refeito mais tarde, sem resposta de erro.
+    if (!expired && gozap && error instanceof GozapError && error.retryable && (job.deferrals ?? 0) < MAX_DEFERRALS) {
+      const delay = deferJob(job);
+      log.warn(`${actor} usou ${name}`, `GoZap fora do ar (${technicalText(error)}) · tento de novo em ${seconds(delay)}`);
+      void react(message, '🕒');
+      return;
+    }
     stats.failures++;
     const { user, footer } = reportError(error, name,
       { actor, context: { ...context, segundos: Math.round((performance.now() - started) / 1000) } });
@@ -511,13 +621,33 @@ async function handle(job: PendingJob): Promise<void> {
   }
 }
 
+/** Quantas vezes um pedido é adiado por a GoZap estar fora do ar, antes de responder com erro. */
+const MAX_DEFERRALS = 6;
+/** Pedidos adiados (continuam em dados/pedidos.json até serem refeitos). */
+const deferred = new Set<string>();
+
+/** Guarda o pedido e o põe na fila de novo mais tarde (30 s, 1 min, 2 min... até 10 min). Devolve a espera. */
+function deferJob(job: PendingJob): number {
+  job.deferrals = (job.deferrals ?? 0) + 1;
+  job.attempts--; // não foi queda do bot: não conta para o "travou"
+  deferred.add(job.id);
+  pending.save(job);
+  const delay = Math.min(10 * 60_000, 30_000 * 2 ** (job.deferrals - 1));
+  setTimeout(() => {
+    deferred.delete(job.id);
+    if (stopping) return; // fica em dados/pedidos.json e é retomado ao reabrir
+    if (enqueue(job).status === 'refused') pending.remove(job.id);
+  }, delay);
+  return delay;
+}
+
 /** Põe um pedido na fila (e no disco, para sobreviver a quedas). */
 function enqueue(job: PendingJob, actor?: string): AddResult {
   const message = job.message;
   const result = queue.add({ id: job.id, chat: message.key.remoteJid!, person: personOf(message) }, async () => {
     job.attempts++;
     pending.save(job);
-    try { await handle(job); } finally { pending.remove(job.id); }
+    try { await handle(job); } finally { if (!deferred.has(job.id)) pending.remove(job.id); }
   });
   if (result.status === 'refused') {
     void refusalNotice(message, result.reason);
@@ -597,6 +727,7 @@ async function restartAfterUpdate(dependencies: boolean): Promise<void> {
   process.stdin.pause();
   await wait(1500); // deixa as últimas respostas saírem
   socket?.end(undefined);
+  gozap?.stop();
   log.update('reabrindo na versão nova...');
   if (process.env.BOT_LAUNCHER === '1') process.exit(dependencies ? EXIT_RESTART_INSTALL : EXIT_RESTART);
   // Aberto por um "npm start" de antes do inicializador: abre o inicializador aqui mesmo, no mesmo terminal.
@@ -722,7 +853,7 @@ function allowSummary(): string {
 /** Resumo do "status": tudo que não precisa ficar o tempo todo na tela. */
 function statusText(): string {
   return [
-    row('Conexão', `${online ? 'online' : 'reconectando'} · aberto há ${formatAge(Math.round((Date.now() - stats.since) / 1000))}`),
+    row('Conexão', `${GOZAP ? 'GoZap · ' : ''}${online ? 'online' : 'reconectando'} · aberto há ${formatAge(Math.round((Date.now() - stats.since) / 1000))}`),
     row('Feitas', `${stats.stickers} figurinha(s) · ${stats.failures} erro(s) desde que abriu`),
     row('Fila', `${queue.runningCount} fazendo · ${queue.waitingCount} esperando · até ${MAX_PARALLEL} ao mesmo tempo, ${MAX_PENDING} no total`),
     row('Quem usa', `${allowSummary()} em ${ALLOW_FILE.file}${ALLOWED.size ? ` + ${ALLOWED_LIST.length} do ALLOWED_NUMBERS` : ''}` +
@@ -812,7 +943,7 @@ async function onMessage(message: WAMessage): Promise<void> {
   }
   if (command === 'ajuda') {
     log.info(`${actor} usou !ajuda`);
-    await reply(message, owner ? `${HELP_TEXT}\n\n${ADMIN_HELP_TEXT}` : HELP_TEXT);
+    await reply(message, owner ? `${HELP}\n\n${ADMIN_HELP_TEXT}` : HELP);
     return;
   }
   // Orientação (sem mídia, tempo errado...) sai na hora, sem passar pela fila.
@@ -970,6 +1101,61 @@ async function connect(): Promise<void> {
   });
 }
 
+/** Mensagem que chegou pela GoZap (SSE ou busca de recuperação) → o mesmo caminho das do Baileys. */
+function onGozapMessage(m: GozapMessage): void {
+  // O que a própria instância mandou (as respostas do bot, inclusive) nunca é tratado: evita laço.
+  if (m.fromMe || m.chat === 'status@broadcast') return;
+  if (m.isGroup && m.chatName) rememberGroups([{ id: m.chat, subject: m.chatName }]);
+  const message = toWAMessage(m);
+  if (DEBUG) logArrival('notify', message);
+  onMessage(message).catch(error => reportError(error, 'ler mensagem'));
+}
+
+/** Busca no /message/find o que chegou desde `since` (a queda, ou MAX_MESSAGE_AGE_MINUTES ao abrir). */
+async function catchUp(since: number): Promise<void> {
+  try {
+    const messages = await gozap!.recent(since);
+    for (const m of messages) onGozapMessage(m);
+    if (DEBUG) log.debug(`recuperação: ${messages.length} mensagem(ns) desde ${new Date(since).toLocaleTimeString('pt-BR')}`);
+  } catch (error) {
+    log.warn('não consegui buscar o que chegou enquanto estava desconectado', technicalText(error));
+  }
+}
+
+/** Modo GoZap: ouve o SSE para sempre (reconectando sozinho) e, a cada conexão, recupera o que chegou na queda. */
+function connectGozap(): void {
+  let downSince: number | undefined;
+  void gozap!.listen({
+    onOpen: () => {
+      const oldest = Date.now() - MAX_AGE_MINUTES * 60_000;
+      // Margem de 2 min antes da queda: o stream pode ter morrido em silêncio um pouco antes de notarmos.
+      const since = downSince === undefined ? oldest : Math.max(oldest, downSince - 2 * 60_000);
+      downSince = undefined;
+      online = true;
+      if (connectedOnce) log.ok('conectado de novo à GoZap');
+      else {
+        connectedOnce = true;
+        showOnline('bot iniciado (GoZap) · ouvindo comandos');
+      }
+      scheduleUpdates();
+      listenTerminal();
+      resumePending();
+      void catchUp(since);
+    },
+    onMessage: onGozapMessage,
+    onDown: (error, delayMs) => {
+      if (stopping) return;
+      if (online) downSince = Date.now(); // nunca conectou: ao abrir, recupera MAX_MESSAGE_AGE_MINUTES inteiro
+      online = false;
+      if (error instanceof GozapError && error.status === 401) {
+        const entry = errorLog.record(error, 'conexão GoZap', { status: 401 }, { code: 'GOZAP-TOKEN' });
+        logError('a GoZap recusou o token (401) · confira GOZAP_TOKEN no .env', undefined, `erro GOZAP-TOKEN · ref ${entry.ref} · tento de novo em ${seconds(delayMs)}`);
+      } else log.warn(`GoZap: conexão caiu (${technicalText(error)}) · tentando de novo em ${seconds(delayMs)}`,
+        delayMs >= 30_000 ? 'o que chegar nesse tempo será respondido quando voltar' : undefined);
+    },
+  });
+}
+
 async function shutdown(signal: string): Promise<void> {
   if (stopping) return;
   stopping = true;
@@ -978,6 +1164,7 @@ async function shutdown(signal: string): Promise<void> {
   clearTimeout(reconnectTimer);
   await Promise.race([queue.idle(), wait(15_000)]);
   socket?.end(undefined);
+  gozap?.stop();
   log.ok(signal === 'SIGTERM' ? 'bot desligado' : 'bot desligado · até logo!');
   process.exit(0);
 }
@@ -1021,8 +1208,14 @@ if (problems.length) {
     '  Windows: winget install Gyan.FFmpeg · Linux: sudo apt install ffmpeg · macOS: brew install ffmpeg');
   process.exit(1);
 }
-status(false, 'conectando...');
+if (GOZAP && !gozap) {
+  log.fail('o bot não pode começar', 'TRANSPORTE=gozap precisa de GOZAP_URL e GOZAP_TOKEN no .env');
+  process.exit(1);
+}
+status(false, GOZAP ? 'conectando à GoZap...' : 'conectando...');
 savedJobs = pending.load();
 for (const job of savedJobs) handled.add(job.id); // se o WhatsApp entregar a mesma mensagem de novo, não faz duas vezes
 await updateAtStartup();
-await connect();
+// GoZap: nenhum socket do Baileys é aberto.
+if (gozap) connectGozap();
+else await connect();

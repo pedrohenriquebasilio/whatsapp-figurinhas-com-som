@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { ConversionError, ToolError } from './ffmpeg.js';
+import { GozapError } from './gozap.js';
 import { LinkError } from './link-download.js';
 import { TimeoutError } from './queue.js';
 
@@ -54,6 +55,14 @@ export function classifyError(error: unknown): ClassifiedError {
     if (/não foi encontrado/.test(error.message)) return { code: 'FFMPEG-FALTA', user: 'O bot está sem o FFmpeg instalado. Avise quem cuida dele.' };
     if (/tempo limite/.test(error.message)) return { code: 'FFMPEG-TEMPO', user: 'A conversão demorou demais. Tente um vídeo mais curto ou mais leve.' };
     return { code: 'FFMPEG', user: 'O conversor falhou com esse arquivo. Tente outro vídeo.' };
+  }
+  if (error instanceof GozapError) {
+    if (error.ambiguous) return { code: 'ENVIO-INCERTO', user: 'A API do WhatsApp não confirmou se a figurinha saiu. Se ela não chegou, mande o pedido de novo.' };
+    if (error.status === 401) return { code: 'GOZAP-TOKEN', user: 'O bot está sem acesso à API do WhatsApp. Avise quem cuida dele.' };
+    if (error.code === 'too_large' || error.status === 413) return { code: 'TAMANHO', user: 'Não consegui criar a figurinha: o arquivo passa de 16 MB.' };
+    if (error.retryable) return { code: 'GOZAP-FORA', user: 'O WhatsApp do bot está fora do ar agora. Tente de novo em alguns minutos.' };
+    if (error.status === 404) return { code: 'WA-DOWNLOAD', user: 'Não consegui baixar o arquivo do WhatsApp (ele pode ter expirado). Reenvie e tente de novo.' };
+    return { code: 'GOZAP', user: 'A API do WhatsApp recusou o pedido. Tente de novo.' };
   }
   const network = codes.some(code => NETWORK_CODES.has(code)) || NETWORK_TEXT.test(text);
   if (error instanceof SendError)

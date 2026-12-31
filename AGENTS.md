@@ -129,6 +129,7 @@ Quem pode usar fica em `dados/liberados.txt` (`LIBERADOS_FILE`; números, JIDs `
 | `src/pending.ts` | Pedidos salvos em `dados/pedidos.json` para retomar depois de queda/atualização (abandona após 2 quedas: `TRAVOU`) |
 | `scripts/ligar-com-windows.ps1` + `LIGAR-COM-O-WINDOWS.bat` | Atalho na pasta Inicializar do Windows (alterna ligado/desligado) |
 | `src/qr-page.ts` | Página local com o QR |
+| `src/gozap.ts` | `TRANSPORTE=gozap`: `GozapClient` (SSE `/sse` com reconexão e vigia de stream mudo, `/message/find` para recuperar a queda, `/send/text`, `/message/react`, `/send/sticker`, `/message/download`), `toWAMessage` (mensagem da GoZap → WAMessage sintético) e `SeenStore` (`dados/gozap-vistas.json`). Figurinha animada até 5 s; erro ambíguo no envio não é repetido |
 | `src/updater.ts` | Atualização automática: `checkForUpdate()` (git ou pacote do GitHub), `installTarball`, `saveEnvSetting`. Nunca toca `.env`, `sessao/`, `saida/`, `node_modules/` |
 | `scripts/iniciar-bot.mjs` | O que o `npm start` roda: abre `src/bot.ts` e o reabre quando ele sai com 75 (atualizou) ou 76 (atualizou e precisa de `npm ci`). JS puro, só módulos do Node |
 | `src/cli.ts` | `npm run converter -- video.mp4 [--trecho 0:42-0:47]` — testa a conversão sem WhatsApp, grava em `saida/` |

@@ -168,6 +168,60 @@ async function extractAudio(source: string, start: number, seconds: number, outp
   return { audio, silent: raw !== undefined && maxVolume <= SILENCE_DB };
 }
 
+export type StickerVideo = {
+  /** MP4 512×512 (H.264 + AAC, se houver áudio). */
+  video: Buffer;
+  hasAudio: boolean;
+  audioSilent?: boolean;
+  durationMs: number;
+  trimmed: boolean;
+  startSeconds: number;
+  clipSeconds: number;
+};
+
+/**
+ * Vídeo/GIF → MP4 curto e já enquadrado em 512×512, para APIs que montam a figurinha com som sozinhas
+ * (GoZap `/send/sticker` com `with_audio`). Mede o volume no mesmo passo, para saber se o áudio está mudo.
+ * No modo `inteiro` as sobras ficam pretas (MP4 não tem transparência).
+ */
+export async function createStickerVideo(input: Buffer, options: { fit?: FitMode; startSeconds?: number; maxSeconds: number }): Promise<StickerVideo> {
+  checkInput(input);
+  const fit = options.fit ?? 'cortar';
+  return withTempDir(async dir => {
+    const source = join(dir, 'entrada'), output = join(dir, 'figurinha.mp4');
+    await writeFile(source, input);
+    const info = await probe(source);
+    if (!info.hasVideo) throw new ConversionError('Não encontrei vídeo nesse arquivo.', 'SEM-VIDEO');
+    checkResolution(info, MAX_VIDEO_PIXELS, 'vídeo');
+    const start = Math.max(0, options.startSeconds ?? 0);
+    const total = info.durationSec;
+    if (total !== undefined && start > 0 && start > total - 0.2)
+      throw new ConversionError(`O vídeo tem só ${formatSeconds(total)}. Escolha um início antes disso.`, 'TRECHO');
+    const seconds = Math.min(options.maxSeconds, (total ?? start + options.maxSeconds) - start);
+    if (seconds < 0.2) throw new ConversionError('O trecho é curto demais (mínimo 0,2 s).', 'TRECHO');
+    const S = STICKER_SIZE;
+    const fps = Math.min(30, Math.round(info.fps ?? 30)) || 30;
+    const pad = fit === 'inteiro' ? `,pad=${S}:${S}:(ow-iw)/2:(oh-ih)/2:color=black` : '';
+    const { stderr } = await ffmpeg(['-loglevel', 'info', ...seekArgs(start), '-t', seconds.toFixed(3), '-i', source,
+      '-map', '0:v:0', ...(info.hasAudio ? ['-map', '0:a:0'] : []), '-sn', '-dn',
+      '-vf', `${framingFilter(fit, fps)}${pad},format=yuv420p`, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26',
+      ...(info.hasAudio ? ['-af', 'volumedetect', '-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-ar', '44100'] : []),
+      '-movflags', '+faststart', '-map_metadata', '-1', '-f', 'mp4', output], 120_000)
+      .catch((error: unknown) => {
+        throw error instanceof ToolError && !/não foi encontrado/.test(error.message)
+          ? new ConversionError('Não consegui ler o vídeo. Ele pode estar corrompido ou num formato não suportado.', 'ARQUIVO-ILEGIVEL') : error;
+      });
+    const raw = /max_volume:\s*(-?[\d.]+|-inf) dB/.exec(stderr)?.[1];
+    const maxVolume = raw === '-inf' ? -Infinity : Number(raw);
+    return {
+      video: await readFile(output), hasAudio: info.hasAudio,
+      audioSilent: info.hasAudio && raw !== undefined && maxVolume <= SILENCE_DB,
+      durationMs: Math.round(seconds * 1000), trimmed: (total ?? 0) > start + seconds + 0.05,
+      startSeconds: start, clipSeconds: seconds,
+    };
+  });
+}
+
 /** Foto → figurinha estática (WebP 512×512, até 100 KB). */
 export async function createStaticSticker(input: Buffer, fit: FitMode = 'cortar', meta?: StickerMetadata): Promise<StickerResult> {
   checkInput(input);
